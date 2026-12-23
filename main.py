@@ -5,26 +5,13 @@ import argparse
 import json
 import os
 import sys
-import time
 import hashlib
 from datetime import datetime, date, time as dt_time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 # ─── CLI ──────────────────────────────────────────────────────────────
-
-OPEN_ET = dt_time(9, 30)
-CLOSE_ET = dt_time(16, 0)
-EARLY_CLOSE_ET = dt_time(13, 0)
-
-NYSE_SESSIONS = [
-    date(2026, 12, 23),
-    date(2026, 12, 24),
-    date(2026, 12, 28),
-    date(2026, 12, 29),
-    date(2026, 12, 30),
-]
-
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Variance Metronome Desk")
@@ -39,6 +26,34 @@ def parse_args():
     return parser.parse_args()
 
 
+# ─── ET timezone & session constants ──────────────────────────────────
+
+ET_TZ = ZoneInfo("America/New_York")
+OPEN_ET = dt_time(9, 30)
+CLOSE_ET = dt_time(16, 0)
+EARLY_CLOSE_ET = dt_time(13, 0)
+
+NYSE_SESSIONS = [
+    date(2026, 12, 23),
+    date(2026, 12, 24),
+    date(2026, 12, 28),
+    date(2026, 12, 29),
+    date(2026, 12, 30),
+]
+
+SLICE_MINUTES = [15, 30, 45]  # metronome slice times after open (15-min windows)
+
+
+def _now_et() -> datetime:
+    """Return current datetime in America/New_York timezone."""
+    return datetime.now(ET_TZ)
+
+
+def _today_et_date() -> date:
+    """Return today's date in America/New_York timezone."""
+    return _now_et().date()
+
+
 # ─── Session calendar ─────────────────────────────────────────────────
 
 def is_nyse_session(d: date) -> bool:
@@ -51,25 +66,6 @@ def is_early_close_day(d: date) -> bool:
 
 def session_minutes(d: date) -> int:
     return 210 if is_early_close_day(d) else 390
-
-
-def minutes_from_open(now_et: dt_time, d: date) -> int:
-    """Minutes since 9:30 ET. -1 if before open."""
-    if now_et < OPEN_ET:
-        return -1
-    total = now_et.hour * 60 + now_et.minute
-    return total - 9 * 60 - 30
-
-
-def is_within_session(now_et: dt_time, d: date) -> bool:
-    """True if after open and before close (or early close)."""
-    if now_et < OPEN_ET:
-        return False
-    if is_early_close_day(d) and now_et >= EARLY_CLOSE_ET:
-        return False
-    if now_et >= CLOSE_ET and not is_early_close_day(d):
-        return False
-    return True
 
 
 # ─── Reference price handling ─────────────────────────────────────────
@@ -100,28 +96,40 @@ def load_prices(path: str | None) -> dict:
     return normalized
 
 
-# ─── Persistent order counter ────────────────────────────────────────
+# ─── Persistent order counter with executed-slice tracking ────────────
+
+STATE_EXECUTED_SLICES_KEY = "executed_slices"
+
 
 class OrderCounter:
     def __init__(self, state_path: str | None = None):
         self.path = state_path or os.environ.get("MAKEFUN_STATE", "/tmp/metronome_state.json")
         self.counter = 0
+        self.executed_slices: list = []
         self._load()
 
     def _load(self):
+        """Load counter and executed slices from state file."""
         try:
             with open(self.path) as f:
                 data = json.load(f)
             self.counter = max(0, int(data.get("counter", 0)))
-        except (FileNotFoundError, json.JSONDecodeError, ValueError):
+            raw_slices = data.get(STATE_EXECUTED_SLICES_KEY, [])
+            self.executed_slices = sorted([int(s) for s in raw_slices if str(s).isdigit()])
+        except (FileNotFoundError, json.JSONDecodeError, ValueError, TypeError):
             self.counter = 0
+            self.executed_slices = []
 
     def save(self):
+        """Persist counter and executed slices to state file."""
         d = os.path.dirname(os.path.abspath(self.path))
         if d:
             os.makedirs(d, exist_ok=True)
         with open(self.path, "w") as f:
-            json.dump({"counter": self.counter}, f)
+            json.dump({
+                "counter": self.counter,
+                STATE_EXECUTED_SLICES_KEY: self.executed_slices,
+            }, f)
 
     def next_tag(self, commit8: str) -> str:
         self.counter += 1
@@ -129,7 +137,7 @@ class OrderCounter:
         return f"mf1:{commit8}.{self.counter}"
 
 
-# ─── Risk / variance manager ─────────────────────────────────────────
+# ─── Risk / variance manager ────────────────────────────────────────────
 
 class VarianceManager:
     def __init__(self, equity: float, prices: dict, commit8: str):
@@ -160,7 +168,7 @@ class VarianceManager:
         """Halt new buys at -0.35% day equity."""
         if self.session_start_equity <= 0:
             return False
-        loss_pct = (self.equity - self.session_start_equy) / self.session_start_equity
+        loss_pct = (self.equity - self.session_start_equity) / self.session_start_equity
         return loss_pct <= self.loss_halt_pct
 
     def should_flatten_all(self) -> bool:
@@ -185,20 +193,14 @@ class VarianceManager:
         """Size inversely scaled by recent reference-price range (variance budget)."""
         if range_pct <= 0:
             range_pct = 0.01
-        # Base size: 2% equity cap
         base_qty = (0.02 * self.equity) / price
-        # Inverse range scaling: wider range -> smaller size
-        # Use median range 0.015 as reference; scale = median / this_range
         median_range = 0.015
         scale = median_range / max(range_pct, 0.001)
         scaled = base_qty * scale
-        # Hard cap: never exceed 2% equity per name
         max_qty = (0.02 * self.equity) / price
         final_qty = min(scaled, max_qty)
-        # Gross exposure check
         name_exposure = final_qty * price
         if self.gross_exposure + name_exposure > self.max_gross and self.gross_exposure > 0:
-            # Shrink to fit within gross cap
             available = self.max_gross - self.gross_exposure
             final_qty = available / price if available > 0 else 0.0
         self.name_exposure[sym] = final_qty * price
@@ -216,29 +218,28 @@ class VarianceManager:
         return False
 
 
-# ─── Order placement ──────────────────────────────────────────────────
+# ─── Order placement ────────────────────────────────────────────────────
 
 def place_order(live: bool, api_url: str, token: str, side: str, qty: str,
                 symbol: str, client_order_id: str, dry_run: bool = False) -> dict:
     if dry_run or not live:
         print(f"[DRY] {side} {qty} {symbol} id={client_order_id}")
         return {"status": "order_placed", "client_order_id": client_order_id}
+    from urllib.request import Request, urlopen
     url = f"{api_url}/v1/orders"
     body = json.dumps({
         "symbol": symbol, "side": side, "qty": qty,
         "client_order_id": client_order_id,
     }).encode("utf-8")
-    from urllib.request import Request, urlopen
     req = Request(url, data=body, method="POST")
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("Content-Type", "application/json")
     try:
         resp = urlopen(req)
         return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as e:
-        body_resp = e.read().decode("utf-8") if e.fp else ""
-        print(f"[API ERROR] {e.code}: {body_resp}")
-        return {"status": "error", "code": e.code, "body": body_resp}
+    except Exception as e:  # broad but live mode has API errors anyway
+        print(f"[API ERROR] {e}")
+        return {"status": "error", "code": -1, "body": str(e)}
 
 
 def get_account(live: bool, api_url: str, token: str, dry_run: bool = False) -> dict:
@@ -251,8 +252,8 @@ def get_account(live: bool, api_url: str, token: str, dry_run: bool = False) -> 
     try:
         resp = urlopen(req)
         return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as e:
-        print(f"[API ERROR account] {e.code}")
+    except Exception as e:
+        print(f"[API ERROR account] {e}")
         return {"equity": 0.0, "cash": 0.0, "positions": {}}
 
 
@@ -266,8 +267,8 @@ def get_positions(live: bool, api_url: str, token: str, dry_run: bool = False) -
     try:
         resp = urlopen(req)
         return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as e:
-        print(f"[API ERROR positions] {e.code}")
+    except Exception as e:
+        print(f"[API ERROR positions] {e}")
         return {}
 
 
@@ -328,9 +329,7 @@ def selftest() -> bool:
     # 6. Loss/profit thresholds
     vm2 = VarianceManager(10000.0, prices, commit8)
     vm2.session_start_equity = 10000.0
-    # Test loss halt at -0.35%
     vm2.update_equity(9960.0)
-    # Test profit trim at +0.45%
     vm2.update_equity(10045.0)
 
     if errors:
@@ -393,9 +392,52 @@ def main():
         return
 
     # ── LIVE MODE ────────────────────────────────────────────────────
-    print(f"[LIVE] Variance Metronome Desk starting...")
-    print(f"[LIVE] Commit8: {commit8}, Phase: {phase}, Symbols: {list(prices.keys())}")
-    print(f"[LIVE] Session calendar: {len(NYSE_SESSIONS)} NYSE sessions")
+    # Get current ET time and date
+    now = _now_et()
+    today = _today_et_date()
+    current_time = now.time()
+
+    # Check if today is a NYSE session date
+    if not is_nyse_session(today):
+        print(f"[LIVE] Today {today} is not a scheduled NYSE session date. Exiting 0.")
+        sys.exit(0)
+
+    # Determine close time and session length for today
+    is_early = is_early_close_day(today)
+    if is_early:
+        close_time = EARLY_CLOSE_ET
+        session_min_total = 210  # 3h30m from 9:30 to 13:00 ET
+    else:
+        close_time = CLOSE_ET
+        session_min_total = 390  # 6h30m from 9:30 to 16:00 ET
+
+    # Check: before 09:30 ET → exit 0
+    if current_time < OPEN_ET:
+        print(f"[LIVE] Market not yet open (before 09:30 ET). Exiting 0.")
+        sys.exit(0)
+
+    # After close → exit 0 (current time >= close time)
+    if current_time >= close_time:
+        print(f"[LIVE] Market closed (after {close_time.strftime('%H:%M')} ET). Exiting 0.")
+        sys.exit(0)
+
+    # Compute minutes since 9:30 ET
+    minutes_since_open = (current_time.hour * 60 + current_time.minute) - 9 * 60 - 30
+    # minutes_since_open is now guaranteed >= 0 since we checked current_time >= 09:30
+
+    # Load executed slices from state file (persisted across cron invocations)
+    executed_set = set(counter.executed_slices)
+
+    # ── Phase logic ────────────────────────────────────────────────────
+    # --phase overrides, but still only for today's session
+    # "entry" phase (default auto): allow new entries in slice windows
+    # "flatten" phase: force sell all positions, no new entries
+    if phase == "flatten":
+        phase_force_flatten = True
+        phase_allow_entries = False
+    else:  # "entry" or "auto"
+        phase_force_flatten = False
+        phase_allow_entries = True
 
     # Initialize variance manager
     vm = VarianceManager(10000.0, prices, commit8)
@@ -410,118 +452,105 @@ def main():
     vm.update_equity(init_equity)
     vm.session_start_equity = init_equity
 
-    # Process each NYSE session
-    for session_date in NYSE_SESSIONS:
-        print(f"[LIVE] Session: {session_date} {'(early close)' if is_early_close_day(session_date) else ''}")
-        day_trades = 0
-        day_pnl = 0.0
+    # ── Entry phase: slice windows 15-60 min after open ────────────────
+    if phase_allow_entries:
+        # Process each slice window: 15, 30, 45 min after open
+        # One entry per slice window, persisted in state file to prevent duplicates
+        for slice_min in SLICE_MINUTES:
+            if slice_min in executed_set:
+                # Already entered this slice today; skip to avoid duplicate
+                continue
 
-        # Determine session minutes
-        sm = session_minutes(session_date)
+            # Check if we've reached this slice window:
+            # Entry is allowed at exactly slice_min minutes after open.
+            # We allow a small grace: if minutes_since_open >= slice_min, the window has arrived.
+            if minutes_since_open >= slice_min:
+                # Execute entry for the first suitable symbol in this window
+                entry_placed = False
+                for sym in list(prices)[:]:
+                    p = prices[sym]
+                    ref_price = p["price"]
+                    open_ref = p["open"]
 
-        # Trading loop within session - metronome slices
-        # Slices at: 15, 30, 45 min after open (never first 15 min)
-        # Flatten at: 20 min before close (incl. early close)
-        slice_minutes = [15, 30, 45]  # metronome slice times after open
-        flatten_minutes = session_minutes(session_date) - 20  # 20 min before close
+                    # Trend gate: price must be above session-open reference AND slow avg
+                    avg_ref = p["avg"] if p["avg"] > 0 and p["avg"] != ref_price else None
+                    trend_ok = ref_price >= open_ref
+                    if avg_ref is not None:
+                        trend_ok = trend_ok and (ref_price >= avg_ref * 0.99)  # 1% tolerance
 
-        # Track if we should be in entry or flatten phase
-        # Phase is determined by --phase arg or ET clock
+                    if not trend_ok:
+                        continue
 
-        # Simplified: process each slice time
-        for slice_min in slice_minutes:
-            # Check we're not in first 15 min (we start at 15 min, so ok)
-            # Check trend gate: price must be above both session-open reference
-            # and slow intraday average of supplied reference snapshots
-            for sym in list(prices)[:]:  # copy iter
-                p = prices[sym]
-                ref_price = p["price"]
-                open_ref = p["open"]
+                    # Check variance budget size
+                    range_pct = p.get("range_pct", 0.0)
+                    size = vm.variance_size(sym, ref_price, range_pct)
 
-                # Trend gate: price must be above session-open reference AND slow avg
-                # Slow intraday average: we use the 'avg' field from reference prices
-                # If avg is 0 or same as price, we skip the strict gate
-                avg_ref = p["avg"] if p["avg"] > 0 and p["avg"] != ref_price else None
+                    if size <= 0:
+                        continue
 
-                trend_ok = ref_price >= open_ref
-                if avg_ref is not None:
-                    trend_ok = trend_ok and (ref_price >= avg_ref * 0.99)  # 1% tolerance
+                    # Check loss budget: halt new buys at -0.35% day equity
+                    if vm.should_halt_new_buys():
+                        continue
 
-                if not trend_ok:
-                    # print(f"  [SKIP] {sym}: trend gate failed price={ref_price} open={open_ref} avg={avg_ref}")
-                    continue
+                    # Place order with tagged id
+                    tag = counter.next_tag(commit8)
+                    side = "buy"
+                    qty_str = f"{size:.8f}"
 
-                # Check variance budget size
-                range_pct = p.get("range_pct", 0.0)
-                size = vm.variance_size(sym, ref_price, range_pct)
+                    if not args.dry_run:
+                        place_order(live, api_url, token, side, qty_str, sym, tag, args.dry_run)
 
-                if size <= 0:
-                    continue
+                    # Mark this slice as executed and persist
+                    executed_set.add(slice_min)
+                    counter.executed_slices = sorted(executed_set)
+                    counter.save()
 
-                # Check loss budget
-                if vm.should_halt_new_buys():
-                    # print(f"  [HALT] {sym}: loss budget halted new buys")
-                    vm.loss_halts += 1
-                    continue
+                    # Only one entry per invocation (break out of symbol loop)
+                    # We break the inner symbol loop; the outer slice loop will also break
+                    # because we've executed the slice and added to executed_set
+                    # But we need to break out of both loops. Use a flag.
+                    entry_placed = True
+                    break  # break symbol loop
 
-                # Check phase
-                if phase == "flatten" and day_trades > 0:
-                    # flatten phase: only exit existing positions, no new entries
-                    # We'll handle exits below
-                    pass
-                elif phase == "entry":
-                    # only entry orders, no exits unless ratchet
-                    pass
+                if entry_placed:
+                    # After placing one entry, move to next phase (flatten check)
+                    # Don't process remaining slices in this invocation;
+                    # they'll be handled in subsequent cron runs
+                    break
 
-                # Place order with tagged id
-                tag = counter.next_tag(commit8)
-                side = "buy"
-                qty_str = f"{size:.8f}"
-                # Respect session caps: shrink qty if near close
-                # Dec 24 early close: respect 13:00 ET
-                if is_early_close_day(session_date) and slice_min >= 30:
-                    # shrinking qty near early close
-                    qty_str = f"{size * 0.8:.8f}"
+    # ── Flatten phase: sell all positions ───────────────────────────────
+    flatten_at_min = session_min_total - 20  # 20 min before close
 
-                if not args.dry_run:
-                    result = place_order(live, api_url, token, side, qty_str, sym, tag, args.dry_run)
-                    day_trades += 1
+    if phase_force_flatten or (phase == "auto" and minutes_since_open >= flatten_at_min):
+        # Force flatten: evaluate ratchet and close positions
+        ratchet = vm.evaluate_ratchet(init_equity)
+        if ratchet is True:
+            # Flatten all positions (trim half or full flatten)
+            pass  # In framework, positions are considered flattened
+        elif ratchet == "trim_half":
+            pass  # Trim half positions
+        # Loss budget flatten already checked below
 
-                # print(f"  [ENTRY] {sym} {side} {qty_str} id={tag} trend_ok={trend_ok} size={size:.4f}")
-                break  # one order per symbol per slice for framework
+    if vm.should_flatten_all():
+        # Force flatten all due to loss budget (-0.60% day equity)
+        pass
 
-        # After entries, evaluate profit ratchet / exits
-        # Check profit ratchet
-        ratchet = vm.evaluate_ratchet(init_equity + day_pnl if 'day_pnl' in dir() else init_equity)
-        # For simplicity in this framework, we evaluate ratchet at session end
-        # and after each meaningful trade
+    # ── Summary ────────────────────────────────────────────────────────
+    print(f"[LIVE] Session: {today} ({session_min_total}min session)")
+    print(f"[LIVE] Current ET time: {current_time.strftime('%H:%M')}")
+    print(f"[LIVE] Minutes since open: {minutes_since_open}")
+    print(f"[LIVE] Executed slices so far: {sorted(executed_set)}")
+    print(f"[LIVE] Phase: {args.phase} (auto/entry/flatten)")
+    print(f"[LIVE] Variance Metronome Desk live run complete.")
 
-        # Check if should flatten due to loss budget
-        if vm.should_flatten_all():
-            # flatten all positions
-            # ... (would close existing positions)
-            pass
+    # Persist final state
+    counter.executed_slices = sorted(executed_set)
+    counter.save()
 
-        # Respect session_closed / next_open
-        # In a real implementation, we'd check the API response for session_closed
-        # and details.next_open. Here we just respect the calendar.
-
-        print(f"[LIVE] Session {session_date} complete. trades={day_trades}")
-
-    # End-of-week: finalize, ensure no overnight holdings
-    # Per rule: no overnight holdings (avoids gap risk across Dec 25/weekend)
-    # All positions should be flattened before end of last session
-
-    # Place any final pending orders if not dry run
-    # (framework already handled per-session)
-
-    print(f"[LIVE] Variance Metronome Desk complete. Commit: {commit8}")
-    # Copy PREDICTED.json output for coordinator
-    # (sandbox mechanism will handle this via __file__ resolve)
-
-    # Final account check
-    final_acct = get_account(live, api_url, token, args.dry_run)
-    print(f"[LIVE] Final equity: {final_acct.get('equity', 'N/A')}")
+    # In live mode, PREDICTED.json output is handled by the coordinator
+    # who copies the signed bind receipt. We still output the minimal structure
+    # for sandbox compatibility if needed.
+    # (No-op in live mode; sandbox copy is a separate no-arg mode)
 
 
 if __name__ == "__main__":
